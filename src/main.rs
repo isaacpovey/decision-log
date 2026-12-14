@@ -1,399 +1,240 @@
-use std::path::Path;
+mod ui;
+
 use std::time::Duration;
 
-use decision_log::store::{Decision, Reversibility, Store, default_db_path, now_ms};
+use anyhow::Result;
+use decision_log::store::feed::{Anchor, Filters, Reading};
+use decision_log::store::{Decision, Store, default_db_path};
 use decision_log::t3::T3Bridge;
 use gpui::{
-    AnyElement, App, Bounds, Context, FontWeight, Hsla, SharedString, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, KeyBinding, ListAlignment, ListOffset, ListState, Menu, MenuItem, Task,
+    TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
 use gpui_platform::application;
 
+actions!(decision_log, [Quit]);
+
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
-const SHORT_ID_LEN: usize = 8;
 
-mod palette {
-    pub const BG: u32 = 0x16181d;
-    pub const CARD: u32 = 0x1f232a;
-    pub const BORDER: u32 = 0x2e333d;
-    pub const TEXT: u32 = 0xe6e8ec;
-    pub const MUTED: u32 = 0x8b93a1;
-    pub const LABEL: u32 = 0x6f7785;
-    pub const ACCENT: u32 = 0x7aa2f7;
-    pub const DANGER: u32 = 0xf7768e;
-    pub const EASY: u32 = 0x9ece6a;
-    pub const MODERATE: u32 = 0xe0af68;
+struct Timeline {
+    store: Store,
+    reading: Reading,
+    rows: Vec<Decision>,
+    list: ListState,
+    latest: i64,
+    pending: i64,
 }
 
-fn short_id(id: &str) -> String {
-    id.chars().take(SHORT_ID_LEN).collect()
-}
-
-fn relative_time(created_at_ms: i64) -> String {
-    let seconds = (now_ms() - created_at_ms).max(0) / 1000;
-    match seconds {
-        0..=59 => format!("{seconds}s ago"),
-        60..=3599 => format!("{}m ago", seconds / 60),
-        3600..=86_399 => format!("{}h ago", seconds / 3600),
-        _ => format!("{}d ago", seconds / 86_400),
+impl Timeline {
+    fn load(store: Store) -> Result<Self> {
+        let reading = store.reading()?;
+        let mut timeline = Self {
+            store,
+            reading,
+            rows: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(320.)),
+            latest: 0,
+            pending: 0,
+        };
+        timeline.reload(timeline.reading.top)?;
+        Ok(timeline)
     }
-}
 
-fn reversibility_color(reversibility: Reversibility) -> u32 {
-    match reversibility {
-        Reversibility::Easy => palette::EASY,
-        Reversibility::Moderate => palette::MODERATE,
-        Reversibility::Hard => palette::DANGER,
+    fn anchor(&self) -> Option<Anchor> {
+        let top = self.list.logical_scroll_top();
+        self.rows.get(top.item_ix).map(|row| Anchor {
+            id: row.id,
+            offset: top.offset_in_item.as_f32(),
+        })
     }
-}
 
-fn where_label(decision: &Decision) -> String {
-    let repo = decision
-        .origin
-        .cwd
-        .as_deref()
-        .and_then(|cwd| Path::new(cwd).file_name())
-        .map_or_else(
-            || "unknown checkout".to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-    match &decision.origin.branch {
-        Some(branch) => format!("{repo} · {branch}"),
-        None => repo,
+    fn save(&mut self) -> Result<()> {
+        self.reading.top = self.anchor();
+        self.store.save_reading(&self.reading)
     }
-}
 
-#[derive(IntoElement)]
-struct Section {
-    label: &'static str,
-    body: SharedString,
-}
-
-impl RenderOnce for Section {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette::LABEL))
-                    .child(self.label),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette::TEXT))
-                    .child(self.body),
-            )
+    fn reload(&mut self, anchor: Option<Anchor>) -> Result<()> {
+        self.latest = self.store.latest_id()?;
+        let mut rows = self.store.visible(&self.reading)?;
+        self.pending = self.store.pending(&self.reading)?;
+        if rows.is_empty() && self.pending > 0 {
+            self.reading.through = self.latest;
+            rows = self.store.visible(&self.reading)?;
+            self.pending = self.store.pending(&self.reading)?;
+        }
+        self.rows = rows;
+        self.list.reset(self.rows.len());
+        if let Some(anchor) = anchor {
+            // If an open-only filter removed the anchor, keep its next older neighbour in place.
+            let index = self.rows.partition_point(|row| row.id > anchor.id);
+            if let Some(row) = self.rows.get(index) {
+                self.list.scroll_to(ListOffset {
+                    item_ix: index,
+                    offset_in_item: px(if row.id == anchor.id {
+                        anchor.offset
+                    } else {
+                        0.
+                    }),
+                });
+            }
+        }
+        self.save()
     }
-}
 
-#[derive(IntoElement)]
-struct Badge {
-    text: SharedString,
-    color: u32,
-}
+    fn poll(&mut self) -> Result<bool> {
+        if self.anchor() != self.reading.top {
+            self.save()?;
+        }
+        let latest = self.store.latest_id()?;
+        if latest == self.latest {
+            return Ok(false);
+        }
+        if self.rows.is_empty() {
+            self.reload(None)?;
+        } else {
+            self.pending = self.store.pending(&self.reading)?;
+            self.latest = latest;
+        }
+        Ok(true)
+    }
 
-impl RenderOnce for Badge {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        div()
-            .px_1p5()
-            .rounded_sm()
-            .border_1()
-            .border_color(rgb(self.color))
-            .text_xs()
-            .text_color(rgb(self.color))
-            .child(self.text)
+    fn jump_to_latest(&mut self) -> Result<()> {
+        if self.reading.return_to.is_none() {
+            self.reading.return_to = self.anchor();
+        }
+        self.reading.through = self.latest;
+        self.reload(None)
+    }
+
+    fn return_to_reading(&mut self) -> Result<()> {
+        let anchor = self.reading.return_to.take();
+        self.reload(anchor)
+    }
+
+    fn filter(&mut self, filters: Filters) -> Result<()> {
+        self.reading.filters = filters;
+        self.reading.return_to = None;
+        self.reload(None)
+    }
+
+    fn toggle_details(&mut self, index: usize) -> Result<()> {
+        let id = self.rows[index].id;
+        if !self.reading.expanded.remove(&id) {
+            self.reading.expanded.insert(id);
+        }
+        self.reading.viewed = Some(id);
+        self.list.remeasure_items(index..index + 1);
+        self.save()
+    }
+
+    fn toggle_review(&mut self, index: usize) -> Result<()> {
+        let row = &self.rows[index];
+        let changed = self.store.set_resolved(row.id, !row.resolved)?;
+        self.reading.viewed = Some(row.id);
+        if self.reading.filters.review.is_some() {
+            return self.reload(self.anchor());
+        }
+        for updated in changed {
+            // Rows are newest first. The previous marker may be outside the active filters.
+            if let Ok(i) = self.rows.binary_search_by(|row| updated.id.cmp(&row.id)) {
+                self.rows[i] = updated;
+                self.list.remeasure_items(i..i + 1);
+            }
+        }
+        self.save()
+    }
+
+    fn resolve_through(&mut self, index: usize) -> Result<()> {
+        let id = self.rows[index].id;
+        self.store.resolve_through(&self.reading.filters, id)?;
+        self.reading.viewed = Some(id);
+        self.reload(self.anchor())
     }
 }
 
 struct DecisionFeed {
-    store: Store,
+    timeline: Timeline,
     bridge: T3Bridge,
-    decisions: Vec<Decision>,
-    last_id: i64,
-    thread_filter: Option<String>,
-    status: Option<SharedString>,
+    menu: Option<ui::Menu>,
+    options: Vec<(String, String)>,
+    status: Option<String>,
     _poll: Task<()>,
 }
 
 impl DecisionFeed {
-    fn new(store: Store, bridge: T3Bridge, cx: &mut Context<Self>) -> Self {
+    fn new(timeline: Timeline, bridge: T3Bridge, cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                if this.update(cx, |feed, cx| feed.refresh(cx)).is_err() {
-                    return;
+                if this
+                    .update(cx, |feed, cx| {
+                        match feed.timeline.poll() {
+                            Ok(false) => return,
+                            Ok(true) => (),
+                            Err(error) => {
+                                feed.status = Some(format!("Could not refresh: {error:#}"))
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
         });
-        let mut feed = Self {
-            store,
+        cx.on_release(|feed, _| {
+            if let Err(error) = feed.timeline.save() {
+                eprintln!("Could not save reading position: {error:#}");
+            }
+        })
+        .detach();
+        Self {
+            timeline,
             bridge,
-            decisions: Vec::new(),
-            last_id: 0,
-            thread_filter: None,
+            menu: None,
+            options: Vec::new(),
             status: None,
             _poll: poll,
-        };
-        feed.load_new();
-        feed
-    }
-
-    fn load_new(&mut self) {
-        match self.store.list_after(self.last_id) {
-            Ok(new) => {
-                if let Some(last) = new.last() {
-                    self.last_id = last.id;
-                }
-                self.decisions.extend(new);
-            }
-            Err(error) => self.status = Some(format!("Could not read decisions: {error:#}").into()),
         }
     }
-
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.load_new();
-        // Notify every tick, not only on new rows, so the relative timestamps stay current.
-        cx.notify();
-    }
-
-    fn open_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) {
-        self.status = self
-            .bridge
-            .open_thread(thread_id)
-            .err()
-            .map(|error| format!("{error:#}").into());
-        cx.notify();
-    }
-
-    fn set_thread_filter(&mut self, filter: Option<String>, cx: &mut Context<Self>) {
-        self.thread_filter = filter;
-        cx.notify();
-    }
-
-    fn is_visible(&self, decision: &Decision) -> bool {
-        self.thread_filter
-            .as_ref()
-            .is_none_or(|filter| decision.origin.thread_id.as_ref() == Some(filter))
-    }
-
-    fn render_meta(decision: &Decision, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let reversibility = decision.input.reversibility;
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .text_color(rgb(palette::MUTED))
-            .child(format!("#{}", decision.id))
-            .child(relative_time(decision.created_at_ms))
-            .child(where_label(decision))
-            .child(Badge {
-                text: format!("{} to undo", reversibility.as_str()).into(),
-                color: reversibility_color(reversibility),
-            })
-            .when_some(decision.origin.thread_id.clone(), |meta, thread_id| {
-                meta.child(
-                    div()
-                        .id(format!("filter-{}", decision.id))
-                        .cursor_pointer()
-                        .text_color(rgb(palette::ACCENT))
-                        .hover(|style| style.underline())
-                        .child(format!("thread {}", short_id(&thread_id)))
-                        .on_click(cx.listener(move |feed, _, _, cx| {
-                            feed.set_thread_filter(Some(thread_id.clone()), cx)
-                        })),
-                )
-            })
-    }
-
-    fn render_actions(decision: &Decision, cx: &mut Context<Self>) -> AnyElement {
-        let Some(thread_id) = decision.origin.thread_id.clone() else {
-            return div()
-                .text_xs()
-                .text_color(rgb(palette::MUTED))
-                .child("No T3 thread id: recorded outside T3")
-                .into_any_element();
-        };
-        div()
-            .flex()
-            .child(
-                div()
-                    .id(format!("open-{}", decision.id))
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(palette::ACCENT))
-                    .text_sm()
-                    .text_color(rgb(palette::ACCENT))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(palette::BORDER)))
-                    .active(|style| style.opacity(0.8))
-                    .child("Open thread in T3")
-                    .on_click(cx.listener(move |feed, _, _, cx| feed.open_thread(&thread_id, cx))),
-            )
-            .into_any_element()
-    }
-
-    fn render_card(&self, decision: &Decision, cx: &mut Context<Self>) -> AnyElement {
-        let input = &decision.input;
-        let alternatives = input
-            .alternatives
-            .clone()
-            .filter(|text| !text.trim().is_empty());
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .bg(rgb(palette::CARD))
-            .border_1()
-            .border_color(rgb(palette::BORDER))
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette::TEXT))
-                    .child(input.title.clone()),
-            )
-            .child(Self::render_meta(decision, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Section {
-                        label: "Context",
-                        body: input.context.clone().into(),
-                    })
-                    .child(Section {
-                        label: "Decision",
-                        body: input.decision.clone().into(),
-                    })
-                    .child(Section {
-                        label: "Why",
-                        body: input.why.clone().into(),
-                    })
-                    .when_some(alternatives, |body, text| {
-                        body.child(Section {
-                            label: "Alternatives considered",
-                            body: text.into(),
-                        })
-                    }),
-            )
-            .child(Self::render_actions(decision, cx))
-            .into_any_element()
-    }
-
-    fn render_header(&self, visible: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(rgb(palette::BORDER))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette::TEXT))
-                    .child("Agent decisions"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette::MUTED))
-                    .child(format!("{visible} shown")),
-            )
-            .when_some(
-                self.thread_filter.as_deref().map(short_id),
-                |header, filter| {
-                    header.child(
-                        div()
-                            .id("clear-filter")
-                            .px_2()
-                            .rounded_md()
-                            .bg(rgb(palette::BORDER))
-                            .text_xs()
-                            .text_color(rgb(palette::TEXT))
-                            .cursor_pointer()
-                            .child(format!("thread {filter}  ×"))
-                            .on_click(
-                                cx.listener(|feed, _, _, cx| feed.set_thread_filter(None, cx)),
-                            ),
-                    )
-                },
-            )
-    }
 }
 
-impl Render for DecisionFeed {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cards: Vec<_> = self
-            .decisions
-            .iter()
-            .rev()
-            .filter(|decision| self.is_visible(decision))
-            .map(|decision| self.render_card(decision, cx))
-            .collect();
-        let visible = cards.len();
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(palette::BG))
-            .child(self.render_header(visible, cx))
-            .when_some(self.status.clone(), |root, message| {
-                root.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .bg(Hsla::from(rgb(palette::DANGER)).opacity(0.15))
-                        .text_color(rgb(palette::DANGER))
-                        .child(message),
-                )
-            })
-            .child(
-                div()
-                    .id("feed")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(cards)
-                    .when(visible == 0, |feed| {
-                        feed.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(palette::MUTED))
-                                .child("No decisions yet. They appear here as agents record them."),
-                        )
-                    }),
-            )
-    }
-}
-
-fn main() -> anyhow::Result<()> {
-    let store = Store::open(&default_db_path())?;
+fn main() -> Result<()> {
+    let timeline = Timeline::load(Store::open(&default_db_path())?)?;
     let bridge = T3Bridge::load()?;
-
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(560.0), px(820.0)), cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", Quit, None),
+        ]);
+        cx.set_menus([
+            Menu::new("Decision Log").items([MenuItem::action("Quit Decision Log", Quit)])
+        ]);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let portrait = cx.displays().into_iter().find(|display| {
+            let size = display.visible_bounds().size;
+            size.height > size.width
+        });
+        let bounds = portrait.as_ref().map_or_else(
+            || {
+                let mut available = size(px(920.), px(1120.));
+                if let Some(display) = cx.primary_display() {
+                    available = available.min(&display.visible_bounds().size);
+                }
+                Bounds::centered(None, available, cx)
+            },
+            |display| display.visible_bounds(),
+        );
         cx.open_window(
             WindowOptions {
+                display_id: portrait.map(|d| d.id()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Decision Log".into()),
@@ -401,10 +242,165 @@ fn main() -> anyhow::Result<()> {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| DecisionFeed::new(store, bridge, cx)),
+            |_, cx| cx.new(|cx| DecisionFeed::new(timeline, bridge, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use decision_log::store::{Assessment, DecisionInput, NewDecision, Origin, Reversibility};
+    use std::path::Path;
+
+    fn insert(store: &Store, thread: &str) -> i64 {
+        store
+            .record(
+                NewDecision {
+                    input: &DecisionInput {
+                        title: "Store retries on the job".into(),
+                        decision: "Add the counter to the job record.".into(),
+                        context: "The retry queue restarts during deploys.".into(),
+                        why: "A restart would otherwise reset the counter.".into(),
+                        alternatives: None,
+                        reversibility: Reversibility::Moderate,
+                    },
+                    origin: &Origin {
+                        thread_id: Some(thread.into()),
+                        ..Origin::default()
+                    },
+                },
+                &Assessment {
+                    fit: "assumption".into(),
+                    basis: "No storage requirement was specified.".into(),
+                    action: "code_edit".into(),
+                    scope: "Two files".into(),
+                    undo: "Revert patch".into(),
+                },
+            )
+            .unwrap()
+    }
+
+    fn empty() -> Timeline {
+        Timeline::load(Store::open(Path::new(":memory:")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn timeline_returns_to_same_item_and_offset_after_arrivals_and_restart() {
+        let mut feed = empty();
+        let id = insert(&feed.store, "A");
+        insert(&feed.store, "A");
+        feed.poll().unwrap();
+        let filters = Filters {
+            thread: Some("A".into()),
+            ..Filters::default()
+        };
+        feed.filter(filters.clone()).unwrap();
+        feed.toggle_details(1).unwrap();
+        feed.list.scroll_to(ListOffset {
+            item_ix: 1,
+            offset_in_item: px(37.),
+        });
+        insert(&feed.store, "B");
+        let newer = insert(&feed.store, "A");
+        assert!(feed.poll().unwrap());
+        assert_eq!(feed.pending, 1);
+        let anchor = Some(Anchor { id, offset: 37. });
+        assert_eq!(feed.anchor(), anchor);
+        let mut feed = Timeline::load(feed.store).unwrap();
+        assert_eq!(feed.reading.filters, filters);
+        assert_eq!(feed.anchor(), anchor);
+        assert_eq!(feed.reading.viewed, Some(id));
+        assert!(feed.reading.expanded.contains(&id));
+        assert!(!feed.rows[1].resolved);
+        assert_eq!(feed.pending, 1);
+        feed.jump_to_latest().unwrap();
+        assert_eq!(feed.rows[0].id, newer);
+        assert_eq!(feed.pending, 0);
+        feed.return_to_reading().unwrap();
+        assert_eq!(feed.anchor(), anchor);
+    }
+
+    #[test]
+    fn timeline_preserves_original_return_point_across_multiple_batches() {
+        let mut feed = empty();
+        let id = insert(&feed.store, "A");
+        feed.poll().unwrap();
+        feed.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(24.),
+        });
+        for _ in 0..2 {
+            let latest = insert(&feed.store, "A");
+            feed.poll().unwrap();
+            feed.jump_to_latest().unwrap();
+            assert_eq!(feed.rows[0].id, latest);
+        }
+        insert(&feed.store, "A");
+        let mut feed = Timeline::load(feed.store).unwrap();
+        assert_eq!(feed.pending, 1);
+        feed.return_to_reading().unwrap();
+        assert_eq!(feed.anchor(), Some(Anchor { id, offset: 24. }));
+        assert_eq!(feed.pending, 1);
+        assert!(feed.reading.return_to.is_none());
+    }
+
+    #[test]
+    fn timeline_moves_last_checked_back_when_reopening_a_decision() {
+        let mut feed = empty();
+        for _ in 0..3 {
+            insert(&feed.store, "A");
+        }
+        feed.poll().unwrap();
+        feed.toggle_review(2).unwrap();
+        feed.toggle_review(0).unwrap();
+        assert!(feed.rows[0].last_checked);
+        assert!(!feed.rows[2].last_checked);
+        assert!(feed.rows[2].resolved);
+        feed.toggle_review(0).unwrap();
+        assert!(!feed.rows[0].resolved);
+        assert!(!feed.rows[0].last_checked);
+        assert!(feed.rows[2].last_checked);
+    }
+
+    #[test]
+    fn timeline_review_is_individual_and_range_respects_filters() {
+        let mut feed = empty();
+        let oldest = insert(&feed.store, "A");
+        let hidden = insert(&feed.store, "B");
+        let middle = insert(&feed.store, "A");
+        let newest = insert(&feed.store, "A");
+        feed.poll().unwrap();
+        feed.toggle_review(1).unwrap();
+        assert!(feed.rows[1].last_checked);
+        assert!(!feed.rows[3].resolved);
+        feed.toggle_review(1).unwrap();
+        assert!(!feed.rows[1].resolved);
+        feed.filter(Filters {
+            thread: Some("A".into()),
+            review: Some("open".into()),
+            ..Filters::default()
+        })
+        .unwrap();
+        feed.resolve_through(1).unwrap();
+        assert_eq!(feed.rows.len(), 1);
+        assert_eq!(feed.rows[0].id, newest);
+        feed.filter(Filters::default()).unwrap();
+        let feed = Timeline::load(feed.store).unwrap();
+        assert_eq!(
+            feed.rows
+                .iter()
+                .map(|d| (d.id, d.resolved, d.last_checked))
+                .collect::<Vec<_>>(),
+            [
+                (newest, false, false),
+                (middle, true, true),
+                (hidden, false, false),
+                (oldest, true, false)
+            ]
+        );
+    }
 }

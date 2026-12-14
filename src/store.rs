@@ -1,3 +1,5 @@
+pub mod feed;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -5,9 +7,6 @@ use anyhow::{Context, Result};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, Row, params};
 use serde::Deserialize;
-
-const PAGE_SIZE: i64 = 500;
-const COLUMNS: &str = "id, created_at_ms, thread_id, cwd, branch, title, context, decision, why, alternatives, reversibility";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +51,34 @@ pub struct DecisionInput {
     pub reversibility: Reversibility,
 }
 
+pub const FITS: &[(&str, &str)] = &[
+    ("within_brief", "Within brief"),
+    ("assumption", "Assumption"),
+    ("beyond_brief", "Beyond brief"),
+    ("conflict", "Conflict"),
+];
+
+pub const ACTIONS: &[(&str, &str)] = &[
+    ("analysis", "Analysis"),
+    ("code_edit", "Code edit"),
+    ("mcp_read", "MCP read"),
+    ("mcp_write", "MCP write"),
+    ("database_read", "DB read"),
+    ("database_write", "DB write"),
+    ("install", "Tool install"),
+    ("command", "Command"),
+    ("external", "External action"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Assessment {
+    pub fit: String,
+    pub basis: String,
+    pub action: String,
+    pub scope: String,
+    pub undo: String,
+}
+
 /// Where the decision came from, filled in by the MCP server rather than the agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Origin {
@@ -65,6 +92,11 @@ pub struct Decision {
     pub id: i64,
     pub created_at_ms: i64,
     pub input: DecisionInput,
+    pub assessment: Option<Assessment>,
+    pub resolved: bool,
+    pub last_checked: bool,
+    pub clock: String,
+    pub day: String,
     pub origin: Origin,
 }
 
@@ -96,6 +128,20 @@ fn decision_from_row(row: &Row) -> rusqlite::Result<Decision> {
     Ok(Decision {
         id: row.get("id")?,
         created_at_ms: row.get("created_at_ms")?,
+        resolved: row.get("resolved")?,
+        last_checked: row.get("last_checked")?,
+        clock: row.get("clock")?,
+        day: row.get("day")?,
+        assessment: match row.get("fit")? {
+            Some(fit) => Some(Assessment {
+                fit,
+                basis: row.get("basis")?,
+                action: row.get("action")?,
+                scope: row.get("scope")?,
+                undo: row.get("undo")?,
+            }),
+            None => None,
+        },
         input: DecisionInput {
             title: row.get("title")?,
             context: row.get("context")?,
@@ -138,9 +184,38 @@ impl Store {
                 alternatives TEXT,
                 reversibility TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS decisions_thread ON decisions(thread_id, id);",
+            CREATE INDEX IF NOT EXISTS decisions_thread ON decisions(thread_id, id);
+            CREATE TABLE IF NOT EXISTS assessment (
+                decision_id INTEGER PRIMARY KEY REFERENCES decisions(id),
+                fit TEXT NOT NULL, basis TEXT NOT NULL, action TEXT NOT NULL,
+                scope TEXT NOT NULL, undo TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS reviewed (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                decision_id INTEGER NOT NULL UNIQUE REFERENCES decisions(id)
+            );
+            CREATE TABLE IF NOT EXISTS reading (id INTEGER PRIMARY KEY, state TEXT NOT NULL);",
         )?;
         Ok(Self { conn })
+    }
+
+    pub fn record(&self, decision: NewDecision<'_>, report: &Assessment) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.insert(decision)?;
+        tx.execute(
+            "INSERT INTO assessment (decision_id, fit, basis, action, scope, undo)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                report.fit,
+                report.basis,
+                report.action,
+                report.scope,
+                report.undo
+            ],
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn insert(&self, NewDecision { input, origin }: NewDecision) -> Result<i64> {
@@ -162,16 +237,6 @@ impl Store {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Up to one page of decisions with an id above `after_id`, oldest first, so callers
-    /// can append in order and catch up over several calls.
-    pub fn list_after(&self, after_id: i64) -> Result<Vec<Decision>> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM decisions WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![after_id, PAGE_SIZE], decision_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 

@@ -2,7 +2,14 @@
 
 A live feed of the decisions [T3 Code](https://github.com/pingdotgg/t3code) agents make that the ticket or your instructions didn't cover. It lets you check what an agent is doing while it runs, without reading the whole thread.
 
-Each entry has a title, the context someone new to the code needs, the decision, why it was made, the alternatives considered and how hard it is to undo. Entries are written for an experienced engineer who hasn't seen the ticket or the codebase.
+## Reading the feed
+
+The app uses the first portrait display it finds. **Aa** cycles through three text sizes. New entries wait behind **↑ new** while you read. **Return** takes you back to your original position, even after several jumps to new entries. The top decision, scroll offset, expanded entries, filters and text size survive a restart.
+
+- Click a summary to resolve it. Click again to reopen it. **Last checked** marks the most recently resolved entry that is still resolved.
+- **Details** expands the full reason, instruction, decision, context and alternatives without changing review status. **Resolve this & older matches** applies only to rows matching the current filters.
+- Use **Open** and **Resolved** to separate outstanding decisions from reviewed ones. Filter further by instructions, action, undo cost, checkout or thread. **Hide easy** is under **Undo cost**.
+- A decision can be within the brief, rely on an assumption, expand the brief or conflict with an instruction. The agent reports the planned action, its scope and how to reverse it. These are the agent’s assessments, not evidence that an action ran. Older entries retain their original undo cost and show **Scope unreported**.
 
 ## How it works
 
@@ -16,11 +23,11 @@ Both use one SQLite file at `~/Library/Application Support/decision-log/decision
 Needs macOS, Xcode (for the Metal shader compiler) and a recent stable Rust.
 
 ```bash
-cargo build --release
-./target/release/decision-log
+./build-app.sh
+open "target/release/Decision Log.app"
 ```
 
-In T3 Code, add a stdio MCP server named `decision-log`. Its command is the absolute path to `target/release/decision-log-mcp`, with no arguments.
+In T3 Code, add a stdio MCP server named `decision-log`. Its command is the absolute path to `target/release/decision-log-mcp`, with no arguments. After upgrading, newly started MCP processes advertise the new fields. Existing processes can keep writing the old format until they restart.
 
 Agents may treat MCP server instructions as optional, so it helps to add the rule to your `AGENTS.md` as well:
 

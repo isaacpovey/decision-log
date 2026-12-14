@@ -3,9 +3,10 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::store::{DecisionInput, NewDecision, Origin, Store};
+use crate::store::{ACTIONS, Assessment, DecisionInput, FITS, NewDecision, Origin, Store};
 
 const SERVER_NAME: &str = "decision-log";
 const TOOL_NAME: &str = "record_decision";
@@ -30,8 +31,10 @@ Call it at the moment you decide, before acting on the decision, not batched at 
 per decision.
 
 Write for an accomplished engineer who has NOT read the ticket, this conversation or this codebase. \
-Spell out the system, the files and the constraint involved. Prefer concrete names (functions, \
-tables, endpoints, numbers) over vague nouns. Keep each field short: a few sentences at most.";
+Start the title with a verb. Put the one concrete consequence that drove the choice in why. \
+Keep file paths and implementation details in context and decision. Do not repeat the title. \
+Report the planned action and its reach. Compare it with the actual instruction. A log entry \
+never authorizes an action or overrides a constraint.";
 
 fn tool_definition() -> Value {
     json!({
@@ -41,11 +44,11 @@ fn tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["title", "context", "decision", "why", "reversibility"],
+            "required": ["title", "context", "decision", "why", "reversibility", "fit", "basis", "action", "scope", "undo"],
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "One line, under 80 characters, naming the decision. Example: 'Store retry count on the job row, not in Redis'."
+                    "description": "One verb-led line under 80 characters. Example: Store retry counts on each upload job."
                 },
                 "context": {
                     "type": "string",
@@ -57,11 +60,31 @@ fn tool_definition() -> Value {
                 },
                 "why": {
                     "type": "string",
-                    "description": "Why this option beat the others. Name the deciding factor. 1-3 sentences."
+                    "description": "One short sentence naming the consequence. Example: A restart would otherwise reset the retry limit."
                 },
                 "alternatives": {
                     "type": "string",
                     "description": "Other options you considered and why you rejected each. Optional."
+                },
+                "fit": {
+                    "type": "string", "enum": FITS.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                    "description": "within_brief: implementation detail inside the requested scope. assumption: inferred an unstated requirement. beyond_brief: expands the requested work. conflict: contradicts an explicit instruction. Stop for permission when required."
+                },
+                "basis": {
+                    "type": "string", "minLength": 1,
+                    "description": "One sentence comparing what was requested with the specific choice left open or changed."
+                },
+                "action": {
+                    "type": "string", "enum": ACTIONS.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                    "description": "Most consequential planned operation. Classify a database update or install by its effect even if invoked via MCP. Ignore this logging call."
+                },
+                "scope": {
+                    "type": "string", "minLength": 1,
+                    "description": "Short target and scale, e.g. 3 Rust files, Linear issue LAB-123, local CLI, production upload_jobs table. Do not invent counts."
+                },
+                "undo": {
+                    "type": "string", "minLength": 1,
+                    "description": "Short concrete reversal step, e.g. Revert one commit, Restore backup, Read only, or Cannot recall sent email."
                 },
                 "reversibility": {
                     "type": "string",
@@ -137,15 +160,30 @@ impl McpServer {
         if name != TOOL_NAME {
             return tool_error(&format!("Unknown tool {name}"));
         }
-        let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-        let input: DecisionInput = match serde_json::from_value(arguments) {
+        let arguments = &params["arguments"];
+        let report = match Assessment::deserialize(arguments) {
+            Ok(report) => report,
+            Err(error) => return tool_error(&format!("Invalid assessment: {error}")),
+        };
+        if !FITS.iter().any(|(key, _)| *key == report.fit)
+            || !ACTIONS.iter().any(|(key, _)| *key == report.action)
+            || [&report.basis, &report.scope, &report.undo]
+                .iter()
+                .any(|text| text.trim().is_empty())
+        {
+            return tool_error("Use a listed fit and action and supply basis, scope and undo.");
+        }
+        let input = match DecisionInput::deserialize(arguments) {
             Ok(input) => input,
             Err(error) => return tool_error(&format!("Invalid arguments: {error}")),
         };
-        match self.store.insert(NewDecision {
-            input: &input,
-            origin: &self.origin,
-        }) {
+        match self.store.record(
+            NewDecision {
+                input: &input,
+                origin: &self.origin,
+            },
+            &report,
+        ) {
             Ok(id) => tool_text(&format!("Recorded decision #{id}. Carry on.")),
             Err(error) => tool_error(&format!("Could not record decision: {error:#}")),
         }
@@ -158,7 +196,7 @@ impl McpServer {
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let params = &message["params"];
 
         let result = match method {
             "initialize" => {
@@ -175,7 +213,7 @@ impl McpServer {
             }
             "ping" => json!({}),
             "tools/list" => json!({ "tools": [tool_definition()] }),
-            "tools/call" => self.call_tool(&params),
+            "tools/call" => self.call_tool(params),
             _ => {
                 let message = format!("Method not found: {method}");
                 return Some(
@@ -271,6 +309,8 @@ mod tests {
         let response = server
             .handle_message(&call(json!({
                 "title": "t", "context": "c", "decision": "d", "why": "w", "reversibility": "easy",
+                "fit": "assumption", "basis": "The ticket leaves the format open.",
+                "action": "code_edit", "scope": "one file", "undo": "Revert the edit",
             })))
             .unwrap();
 
@@ -279,13 +319,45 @@ mod tests {
         let stored = server.store.list_after(0).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].origin, server.origin);
+        let report = stored[0].assessment.as_ref().unwrap();
+        assert_eq!(report.action, "code_edit");
+        assert_eq!(report.fit, "assumption");
+        assert_eq!(report.undo, "Revert the edit");
+    }
+
+    #[test]
+    fn assessment_schema_and_server_reject_incomplete_or_unknown_classifications() {
+        let server = server();
+        let schema = tool_definition();
+        let required = schema["inputSchema"]["required"].as_array().unwrap();
+        let valid = json!({
+            "title": "t", "context": "c", "decision": "d", "why": "w", "reversibility": "hard",
+            "fit": "conflict", "basis": "Only reading was requested.",
+            "action": "database_write", "scope": "jobs", "undo": "Restore snapshot",
+        });
+        for key in ["fit", "basis", "action", "scope", "undo"] {
+            assert!(required.contains(&json!(key)));
+            let mut invalid = valid.clone();
+            invalid[key] = if matches!(key, "action" | "fit") {
+                json!("invented")
+            } else {
+                json!(" ")
+            };
+            let response = server.handle_message(&call(invalid)).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+        }
+        assert_eq!(server.store.latest_id().unwrap(), 0);
     }
 
     #[test]
     fn rejects_a_decision_missing_required_fields() {
         let server = server();
         let response = server
-            .handle_message(&call(json!({ "title": "t" })))
+            .handle_message(&call(json!({
+                "title": "t",
+                "fit": "within_brief", "basis": "Format unspecified.",
+                "action": "code_edit", "scope": "one file", "undo": "Revert the edit",
+            })))
             .unwrap();
 
         assert_eq!(response["result"]["isError"], true);
