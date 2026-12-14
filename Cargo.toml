@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Live feed of the unplanned decisions T3 Code agents make"
 repository = "https://github.com/isaacpovey/decision-log"
+license = "MIT"
 publish = false
 
 [dependencies]

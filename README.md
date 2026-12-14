@@ -41,3 +41,7 @@ decide, before acting on it, once per decision.
 cargo test
 cargo clippy --all-targets
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
