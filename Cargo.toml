@@ -1,0 +1,15 @@
+[package]
+name = "decision-log"
+version = "0.1.0"
+edition = "2024"
+description = "Live feed of the unplanned decisions T3 Code agents make"
+repository = "https://github.com/isaacpovey/decision-log"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
